@@ -116,6 +116,37 @@ $ ./decrumb.py --cookie 'BIGipServerpool_http=1677787402.20480.0000'
 `label` is set instead of `ip` for backend-identity vendors (HAProxy `server`,
 Tomcat `node`); `endpoint` appears only in `--auto`.
 
+## Finding targets with Shodan
+
+These load balancers are *everywhere* on the public internet, and many leak the
+persistence cookie in their banner — so you can confirm decrumb works against
+real data. Observed Shodan exposure (persistence-cookie banners):
+**NetScaler ≈ 170k · HAProxy ≈ 98k · F5 BIG-IP ≈ 11.5k · A10 ≈ 130**.
+
+| Vendor | Shodan query | decrumb |
+|---|---|---|
+| F5 BIG-IP | `"Set-Cookie: BIGipServer"` · `http.favicon.hash:-335242539` | decodes → backend IP:port |
+| A10 Thunder/AX | `"Set-Cookie: sto-id"` · `product:"A10"` | decodes → backend IP:port |
+| HAProxy | `"Set-Cookie: SERVERID"` · `"Server: HAProxy"` | decodes → backend label (`--vendor haproxy`) |
+| Citrix NetScaler (LB) | `"Set-Cookie: NSC_"` `-"NSC_AAAC"` · `http.component:"Citrix"` | decodes → backend IP:port |
+| Citrix NetScaler (Gateway) | `"Set-Cookie: NSC_AAAC"` · `product:"Citrix NetScaler Gateway"` | `--fingerprint` (opaque auth cookie) |
+| F5 ASM / Imperva / AWS ALB | `"Set-Cookie: TS01"` · `"Set-Cookie: incap_ses"` · `"Set-Cookie: AWSALB"` | `--fingerprint` (opaque) |
+
+Scope the query with `country:XX`, `org:"..."`, `hostname:"example.com"`, or
+`net:"a.b.c.0/24"`.
+
+The decode itself is **passive** — the cookie is already in Shodan's stored
+banner, so you can recover the backend without touching the host:
+
+```bash
+# pull the Set-Cookie straight out of a Shodan banner and decode it offline
+shodan host 1.2.3.4 | grep -i 'Set-Cookie' | decrumb -
+```
+
+> Discovery via Shodan is passive OSINT. Running `decrumb --auto`/`--disclose`
+> *live* against a discovered host is active and requires authorization for that
+> target. Shodan results are candidates, not permission.
+
 ## Security
 
 Server-controlled strings (cookie names, pool names, labels) are escaped before
@@ -125,7 +156,7 @@ console. JSON output is safe via `json.dumps`.
 ## Tests
 
 ```bash
-pip install pytest && pytest          # 18 regression vectors across all decoders
+pip install pytest && pytest          # 19 regression vectors across all decoders
 ```
 
 ## Exit codes
