@@ -61,7 +61,7 @@ PRIVATE_IP_RE = re.compile(
 # --- opaque / fingerprint-only cookie names ---------------------------------
 # (compiled regex, technology, decodable-by-decrumb)
 FINGERPRINTS = [
-    (r"^NSC_AAAC|^citrix_ns_id|^pwcount|^NSC_TASS|^NSC_TMAS", "Citrix NetScaler (AAA/Gateway)", False),
+    (r"^NSC_(AAAC|AAAS|TMAS|TMAA|TASS|EPAC)$|^citrix_ns_id|^pwcount", "Citrix NetScaler (AAA/Gateway)", False),
     (r"^NSC_", "Citrix NetScaler (LB persistence)", True),
     (r"^BIGipServer", "F5 BIG-IP (LB persistence)", True),
     (r"^TS[0-9a-fA-F]{6,}", "F5 BIG-IP ASM (TS cookie)", False),
@@ -233,7 +233,14 @@ def decode_alteon(value: str):
 # ---------------------------------------------------------------------------
 # detection + dispatch
 # ---------------------------------------------------------------------------
+# Reserved Citrix NSC_ cookies that are auth/session/system — NOT LB persistence,
+# so they must not be decoded as a backend IP:port (they yield garbage).
+NS_RESERVED = {"NSC_AAAC", "NSC_AAAS", "NSC_TMAS", "NSC_TMAA", "NSC_TASS", "NSC_EPAC"}
+
+
 def detect_vendor(name: str, value: str) -> str | None:
+    if name.upper() in NS_RESERVED:
+        return None  # Gateway/AAA cookie — see --fingerprint, not decodable
     if name.startswith("NSC_"):
         return "netscaler"
     if name.startswith("BIGipServer"):

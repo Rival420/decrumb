@@ -109,6 +109,15 @@ def test_detect_vendor():
     assert d.detect_vendor("sessionid", "whatever") is None
 
 
+def test_netscaler_reserved_cookies_not_decoded():
+    # NSC_AAAC / NSC_TMAS etc. are Gateway/AAA/system cookies, NOT LB persistence.
+    # They must not auto-decode to a bogus backend IP.
+    assert d.detect_vendor("NSC_AAAC", "deadbeefdeadbeefdeadbeef") is None
+    assert d.detect_vendor("NSC_TMAS", "abcdef") is None
+    # a genuine persistence-cookie name still resolves to netscaler
+    assert d.detect_vendor("NSC_MC_WT_FUJT_IUUQ", "ffffffff") == "netscaler"
+
+
 # --- security: terminal-escape neutralisation --------------------------------
 def test_safe_escapes_control_bytes():
     out = d.safe("NSC_\x1b[31m\x07PWN")
