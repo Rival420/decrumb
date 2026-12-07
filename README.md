@@ -1,87 +1,71 @@
 # decrumb
 
-Follow a load-balancer **persistence cookie** back to the internal backend.
-
-`decrumb` decodes the persistence cookies set by **Citrix NetScaler (ADC)** and
-**F5 BIG-IP** into the internal pool-member / service **IP and port** they leak.
-Both products, by default (no cookie encryption), encode the chosen backend in a
-trivially reversible way — a reliable internal-topology disclosure during an
-assessment.
+Follow a load-balancer **persistence cookie** back to the internal backend — and
+more. `decrumb` decodes LB/ADC persistence cookies into the internal
+**IP:port / backend identity** they leak, **fingerprints** opaque LB/WAF
+cookies, and **discloses** internal addressing via non-cookie HTTP techniques.
 
 > Single-file, **no dependencies** (Python 3.8+, standard library only).
 > Use only against systems you are authorized to test.
 
-## Supported cookies
+## Supported vendors
 
-### Citrix NetScaler — `NSC_<encoded-vserver>=<hex>`
-```
-vserver name : per-letter Caesar shift of -1     "IUUQ" -> "HTTP"
-IP   block   : 4 bytes XOR 0x03 08 1e 11          -> dotted quad
-PORT block   : trailing 2 bytes XOR 0x3630        -> integer
-```
-XOR keys are the standard constants for the default unencrypted scheme; override
-with `--ip-key` / `--port-key` for odd builds.
+| Vendor | Cookie | Leaks | Auto-detect |
+|---|---|---|---|
+| **Citrix NetScaler** | `NSC_<vserver>=<hex>` | backend **IP:port** + vserver name | ✓ |
+| **F5 BIG-IP** | `BIGipServer<pool>=<value>` | backend **IP:port** + pool name | ✓ |
+| **A10 Thunder/AX** | `sto-id[-…]=<A–P chars>` | backend **IP:port** | ✓ |
+| **HAProxy** | `<name>=<server>[~sessid]` | backend **server label** | ✓ (prefix mode) / `--vendor haproxy` |
+| **Tomcat / Java** | `JSESSIONID=<id>.<jvmRoute>` | backend **node name** | ✓ |
+| **Radware Alteon** | `<name>=<hex\|base64>` | **VIP / real-server IP / port** | `--vendor alteon` (firmware-dependent) |
 
-### F5 BIG-IP — `BIGipServer<pool>=<value>`
-| Format | Example value | Decoding |
-|---|---|---|
-| `ipv4-decimal` | `1677787402.20480.0000` | IP = little-endian of int1; port = byte-swapped int2 |
-| `ipv4-rd-hex` | `rd5o00000000000000000000ffffc0a80064o80` | IP = hex (big-endian); port = decimal |
-| `ipv4-hex` | `c0a80064o443` | IP = hex; port = decimal |
-| `ipv6` | `vi2001...0001.0000` | IPv6 (best effort) |
+### Encoding notes
+- **NetScaler** — vserver name = Caesar −1 (`IUUQ`→`HTTP`); IP = 4 bytes XOR `0x03081e11`; port = 2 bytes XOR `0x3630`. Override keys with `--ip-key`/`--port-key`.
+- **F5** — `ipv4-decimal` (`1677787402.20480.0000`), `ipv4-rd-hex` (`rd5o…ffff<hexip>o<port>`), `ipv4-hex`, best-effort `ipv6`.
+- **A10** — `sto-id` value over the `A`–`P` alphabet (each char = nibble+65); 8 chars = IP, 12 = IP+port; octets reversed, port chars reordered.
+- **Alteon** — best-effort/firmware-dependent: `hex-ip` (`C0804F0E`→`192.128.79.14`) and the 28-char insert layout (`VIP|CIP|RPORT|rand`, optionally base64-wrapped). Gated behind `--vendor alteon` so it never false-positives in auto mode.
 
-Encrypted cookies (a cookie passphrase / encryption is configured) are not
-decodable and are reported as such.
+Encrypted cookies (cookie passphrase / encryption enabled) aren't decodable and are reported as such.
 
 ## Install
 
 ```bash
-git clone https://github.com/Rival/decrumb.git
+git clone https://github.com/Rival420/decrumb.git
 cd decrumb
-chmod +x decrumb.py
+chmod +x decrumb.py            # run directly, or:
+pipx install .                 # installs a `decrumb` command (no runtime deps)
 ```
-
-No `pip install` required.
 
 ## Usage
 
 ```bash
-# Auto mode: just give the host — it finds a backend-routed path for you
+# Decode — auto-find a backend-routed path, then decode whatever cookie appears
 ./decrumb.py --auto https://target.example/
 
-# Fetch a specific URL and decode any persistence cookie it sets
+# Decode a specific URL or a captured cookie (vendor auto-detected)
 ./decrumb.py https://target.example/x.aspx
+./decrumb.py --cookie 'sto-id=ABMIGEAKNNGD'                 # A10
+./decrumb.py --cookie 'BIGipServerpool=1677787402.20480.0000'
+./decrumb.py --vendor alteon --cookie 'myLB=C0804F0E'       # force a vendor
 
-# Decode a captured cookie, fully offline (NetScaler or F5 — auto-detected)
-./decrumb.py --cookie 'NSC_MC_WT_BQQ_IUUQ=ffffffff091c003900003660'
-./decrumb.py --cookie 'BIGipServerpool_http=1677787402.20480.0000'
+# Fingerprint — identify the fronting LB/WAF from cookie names (incl. opaque ones)
+./decrumb.py --fingerprint https://target.example/
+curl -sD - -o /dev/null https://target.example/ | ./decrumb.py --fingerprint -
 
-# Pipe raw response headers in from curl (note '-')
-curl -sk -D - -o /dev/null https://target.example/ | ./decrumb.py -
+# Disclose — non-cookie internal-IP disclosure (header harvest, IIS no-Host, PROPFIND)
+./decrumb.py --disclose https://target.example/
 
-# JSON output for pipelines / automation flows
+# Pipelines / flows
 ./decrumb.py --auto https://target.example/ --json | jq -r '.[] | "\(.ip):\(.port)"'
-
-# Skip TLS verification (self-signed LB certs are common)
-./decrumb.py -k https://target.example/x.aspx
-
-# See every probe attempt (auto mode)
-./decrumb.py --auto -k -v https://target.example/
 ```
 
-### Auto mode (`--auto`) — works for both NetScaler and F5
+### `--auto` (NetScaler · F5 · A10 · HAProxy · Tomcat)
 
 The cookie is only inserted when a request is actually **load-balanced to a
-backend**. A cache *hit* (e.g. NetScaler integrated cache — response carries
-`Age:` / `Via: NS-CACHE`) makes no LB decision and sets no cookie, so pointing
-the tool at a cached home page often yields nothing.
-
-`--auto` requests a sequence of **freshly-randomised, cache-missing paths**
-(e.g. `/<random>.aspx`) with `Cache-Control: no-cache`. A never-before-seen
-random name can't be cached and a dynamic extension routes to the app backend,
-so the LB decision fires and the cookie appears — usually on the first probe. It
-stops at the first `NSC_`/`BIGipServer` cookie and reports which endpoint
-produced it (`[*] cookie set by: …`, or the `endpoint` field in `--json`).
+backend**; a cache hit (e.g. `Age:`/`Via: NS-CACHE`) sets no cookie. `--auto`
+requests freshly-randomised, cache-missing paths (`/<random>.aspx`, with
+`Cache-Control: no-cache`) until any supported cookie appears, then decodes it
+and reports the endpoint that produced it. Tune with `--attempts N` (default 16).
 
 ```
 $ ./decrumb.py --auto -k -v https://target.example/
@@ -89,73 +73,85 @@ $ ./decrumb.py --auto -k -v https://target.example/
 [*] cookie set by: https://target.example/c9c0d00af1.aspx
 [+] cookie   : NSC_MC_WT_BQQ_IUUQ  (netscaler)
     vserver  : LB_VS_APP_HTTP
-    backend  : 10.20.30.40:80 (RFC1918)  [hex-xor]
+    backend  : 10.20.30.40:80 (RFC1918)  [ns-hex-xor]
 ```
 
-Tune the probe budget with `--attempts N` (default 16). A clean negative ("No
-persistence cookie after N probes") means the vserver/pool isn't using cookie
-persistence (SOURCEIP/none) or the cookie is encrypted — not a reachability issue.
+### `--fingerprint`
 
-### Example output
+Maps cookie names to the fronting technology even when the value is encrypted
+(AWS ALB/ELB, Azure App Gateway, GCLB, Akamai, Imperva/Incapsula, Cloudflare,
+F5 ASM, Barracuda, …), and flags which are decodable by decrumb.
 
+```
+$ ./decrumb.py --fingerprint https://target.example/
+[+] AWSALB  ->  AWS Application Load Balancer (encrypted)  (opaque (fingerprint only))
+[+] NSC_abc ->  Citrix NetScaler (LB persistence)  (decode with decrumb)
+```
+
+### `--disclose`
+
+Non-cookie internal-IP disclosure: harvests disclosure-relevant response
+headers (`Via`, `X-Served-By`, `X-Backend-Server`, `Content-Location`, internal
+`Server` names…), runs the classic **IIS HTTP/1.0 no-`Host`** redirect probe,
+and a WebDAV `PROPFIND` — then reports any RFC1918 / link-local addresses found
+and where they leaked from.
+
+### Example decode output
 ```
 $ ./decrumb.py --cookie 'BIGipServerpool_http=1677787402.20480.0000'
 [+] cookie   : BIGipServerpool_http  (f5)
     pool     : pool_http
-    backend  : 10.1.1.100:80 (RFC1918)  [ipv4-decimal]
+    backend  : 10.1.1.100:80 (RFC1918)  [f5-ipv4-decimal]
 ```
 
 ### JSON schema (per cookie)
-
 ```json
 {
-  "vendor": "netscaler",
-  "cookie": "NSC_...",
-  "backend_name": "LB_VS_...",
-  "value": "ffffffff...",
-  "ip": "10.20.30.40",
-  "port": 80,
-  "format": "hex-xor",
-  "rfc1918": true,
-  "error": null,
-  "endpoint": "https://target/....aspx"
+  "vendor": "a10", "cookie": "sto-id", "value": "ABMIGEAKNNGD",
+  "backend_name": null, "ip": "10.100.200.1", "port": 25565,
+  "label": null, "format": "a10-sto-id", "rfc1918": false,
+  "error": null, "endpoint": "https://target/....aspx"
 }
 ```
-(`backend_name` is the NetScaler vserver name or the F5 pool name; `endpoint`
-is present only in `--auto` mode.)
+`label` is set instead of `ip` for backend-identity vendors (HAProxy `server`,
+Tomcat `node`); `endpoint` appears only in `--auto`.
 
-## Notes & gotchas
+## Security
 
-- **Trigger the cookie on a backend-routed path** — use `--auto`, or request a
-  dynamic/cache-missing path yourself. A cache hit (`Age:` header) sets no cookie.
-- The cookie is also set on `4xx`/`5xx` responses — the tool reads those too.
-- Non-standard cookie names: force decoding of a raw value with
-  `--vendor netscaler|f5` alongside `--cookie`.
-- NetScaler keys can vary on unusual builds; if a result looks implausible
-  (non-RFC1918), try alternate `--ip-key` / `--port-key`.
+Server-controlled strings (cookie names, pool names, labels) are escaped before
+printing, so a hostile target can't inject terminal escape sequences into your
+console. JSON output is safe via `json.dumps`.
+
+## Tests
+
+```bash
+pip install pytest && pytest          # 18 regression vectors across all decoders
+```
 
 ## Exit codes
 
-| code | meaning                               |
-|------|---------------------------------------|
-| 0    | at least one cookie decoded           |
-| 2    | bad arguments                         |
-| 3    | fetch failed                          |
-| 4    | no supported persistence cookie found |
-| 5    | cookie(s) found but none decodable    |
+| code | meaning |
+|------|---------|
+| 0 | at least one cookie decoded / fingerprint hit / IP disclosed |
+| 2 | bad arguments |
+| 3 | fetch failed |
+| 4 | nothing found |
+| 5 | cookie(s) found but none decodable |
 
 ## Defensive remediation
 
-- **NetScaler:** enable cookie encryption (configure a cookie passphrase /
-  `COOKIE_ENCRYPT`) or use a non-cookie persistence type. See Citrix CTX220162.
-- **F5 BIG-IP:** set the persistence profile cookie method to **encrypt** (or
-  **hash**) instead of **insert**, so the member IP/port aren't recoverable.
+- **NetScaler** — enable cookie encryption (cookie passphrase / `COOKIE_ENCRYPT`) or a non-cookie persistence type. (Citrix CTX220162)
+- **F5 BIG-IP** — set the persistence-profile cookie method to **encrypt** (or **hash**) instead of **insert**. (K6917)
+- **A10** — use an encrypted persistence cookie; the default `sto-id` obfuscation is trivially reversible.
+- **HAProxy/Tomcat** — avoid leaking real server names in `cookie`/`jvmRoute` values; use opaque identifiers.
 
 ## References
 
 - SRA — *Finding and Decoding BIG-IP and NetScaler Cookies with Burp Suite*
-- Citrix — *HTTP cookie persistence* (NetScaler ADC docs); CTX220162 — *securing the persistent cookie*
+- Citrix — *HTTP cookie persistence*; CTX220162 — *securing the persistent cookie*
 - F5 — *K6917: Overview of BIG-IP persistence cookie encoding*
+- MovingPackets — *A10 Networks ACOS Critical Insecure Cookie Vulnerability* (parts 1 & 2)
+- Radware Alteon — *Application Guide: cookie-based persistence*
 
 ## License
 
